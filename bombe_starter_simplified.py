@@ -120,7 +120,34 @@ def _core_tables(order: tuple[str, str, str], positions: str, last_index: int) -
     #   * for every contact x=0..25, calculate rotor-only transformation
     #     R_i(x) using forward rotor trip, reflector, backward rotor trip
     # Return a list of length last_index+1, each a tuple of 26 indices.
-    raise NotImplementedError('TODO 4: _core_tables')
+    if len(order) != 3 or len(set(order)) != 3 or any(name not in ROTOR_SPECS for name in order):
+        raise ValueError('Order must specify three distinct rotor names')
+    if not isinstance(positions, str) or len(positions) != 3:
+        raise ValueError('Starting windows must be three letters')
+    left, middle, right = [Rotor(name, *ROTOR_SPECS[name], position=letter)
+                           for name, letter in zip(order, positions)]
+    reflector = Reflector(REFLECTOR_B)
+    tables = []
+    for _ in range(last_index + 1):
+        middle_at_notch = middle.at_notch
+        right_at_notch = right.at_notch
+        if middle_at_notch:
+            left.advance()
+        if middle_at_notch or right_at_notch:
+            middle.advance()
+        right.advance()
+        table = []
+        for x in range(26):
+            x = right.forward(x)
+            x = middle.forward(x)
+            x = left.forward(x)
+            x = reflector.reflect(x)
+            x = left.backward(x)
+            x = middle.backward(x)
+            x = right.backward(x)
+            table.append(x)
+        tables.append(tuple(table))
+    return tables
 
 
 def _assign(mapping: dict[str, str], a: str, b: str) -> bool:
@@ -223,7 +250,37 @@ class BombeSimulator:
         # ValueError. Reject > max_pairs nontrivial swaps.
         # Return partial mapping, pair list, fixed letters, and counts of
         # checked / unresolved menu edges (see instructor specification).
-        raise NotImplementedError('TODO 5: BombeSimulator.propagate')
+        if any(not isinstance(letter, str) or len(letter) != 1 or letter.upper() not in ALPHABET
+               for letter in (test_letter, guessed_partner)):
+            raise ValueError('Expected one A-Z letter')
+        if not isinstance(max_pairs, int) or not 0 <= max_pairs <= 10:
+            raise ValueError('Expected a plugboard pair limit from 0 to 10')
+        tables = _core_tables(order, positions, max(i for i, _, _ in menu.edges))
+        mapping = {}
+        _assign(mapping, test_letter.upper(), guessed_partner.upper())
+        if _pair_count(mapping) > max_pairs:
+            raise ValueError('Too many plugboard pairs')
+        changed = True
+        while changed:
+            changed = False
+            for i, plain, cipher in menu.edges:
+                table = tables[i]
+                if plain in mapping:
+                    partner = ALPHABET[table[ALPHABET.index(mapping[plain])]]
+                    changed = _assign(mapping, cipher, partner) or changed
+                if cipher in mapping:
+                    partner = ALPHABET[table[ALPHABET.index(mapping[cipher])]]
+                    changed = _assign(mapping, plain, partner) or changed
+                if _pair_count(mapping) > max_pairs:
+                    raise ValueError('Too many plugboard pairs')
+        checked = sum(p in mapping and c in mapping for _, p, c in menu.edges)
+        return {
+            'mapping': dict(sorted(mapping.items())),
+            'pairs': tuple(sorted(a + b for a, b in mapping.items() if a < b)),
+            'fixed_letters': tuple(sorted(a for a, b in mapping.items() if a == b)),
+            'checked_edges': checked,
+            'unresolved_edges': len(menu.edges) - checked,
+        }
 
     def run_menu(self, menu: CribMenu, order: tuple[str, str, str],
                  positions_to_try, test_letter: str | None = None,
@@ -236,7 +293,21 @@ class BombeSimulator:
         # TODO 6: For each candidate starting window and each hypothesized
         # partner, call propagate(). Discard contradictions and report all
         # surviving partial hypotheses. Never claim they are complete keys.
-        raise NotImplementedError('TODO 6: BombeSimulator.run_menu')
+        if test_letter is None:
+            test_letter = menu.suggested_test_letter()
+        stops = []
+        order = tuple(order)
+        partners = tuple(partners)
+        for positions in positions_to_try:
+            for partner in partners:
+                try:
+                    info = self.propagate(menu, order, positions, test_letter, partner, max_pairs)
+                except ValueError:
+                    continue
+                stops.append(dict(info, order=order, positions=positions,
+                                  offset=menu.offset, test_letter=test_letter.upper(),
+                                  guessed_partner=partner.upper()))
+        return stops
 
 
 class CandidateChecker:
@@ -253,7 +324,12 @@ class CandidateChecker:
         # TODO 7: Build a fresh completed Phase 1 machine with ALL proposed
         # plugboard pairs, decrypt the ciphertext, and check its crib slice.
         # Return a dict matching the documented instructor interface.
-        raise NotImplementedError('TODO 7: CandidateChecker.check')
+        machine = make_machine(positions=positions, order=order, pairs=pairs)
+        plaintext = machine.process_text(self._ciphertext)
+        start = self.menu.offset
+        end = start + len(self.menu.crib)
+        return {'matches_crib': plaintext[start:end] == self.menu.crib,
+                'plaintext': plaintext}
 
 
 def main():
